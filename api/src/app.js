@@ -4,6 +4,7 @@
 import { ApiError, validationError } from './lib/errors.js';
 import { verifyToken } from './lib/auth.js';
 import { isPlainObject } from './lib/validate.js';
+import { docsResponse } from './docs.js';
 
 const BASE = '/api/v1';
 const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
@@ -93,8 +94,12 @@ async function handle(req) {
 
   // Службова сторінка, щоб перевірити в браузері, що сервер живий
   if (pathname === '/' && req.method === 'GET') {
-    return { status: 200, body: { name: 'Hotels API', version: 'v1', base_url: BASE, status: 'ok' } };
+    return { status: 200, body: { name: 'Hotels API', version: 'v1', base_url: BASE, docs: '/api-docs', status: 'ok' } };
   }
+
+  // Документація: Swagger UI і файл swagger.yaml (без токена)
+  const docs = docsResponse(req.method, pathname);
+  if (docs) return docs;
 
   if (!pathname.startsWith(`${BASE}/`)) {
     throw new ApiError(404, 'ROUTE_NOT_FOUND', `Route ${req.method} ${pathname} not found`);
@@ -157,7 +162,13 @@ export async function requestListener(req, res) {
   try {
     const result = await handle(req);
     status = result.status ?? 200;
-    send(res, status, result.body, result.headers);
+    if (result.raw !== undefined) {
+      // Не JSON (сторінка Swagger UI, файл swagger.yaml) — віддаємо як є
+      res.writeHead(status, { 'Content-Type': result.contentType, 'Content-Length': Buffer.byteLength(result.raw) });
+      res.end(result.raw);
+    } else {
+      send(res, status, result.body, result.headers);
+    }
   } catch (err) {
     if (err instanceof ApiError) {
       status = err.status;

@@ -52,5 +52,7 @@ npm run db:reset   # restore the database to its initial state (stop the server 
 
 ## Documentation
 
+- Swagger UI (interactive docs, "Try it out"): <http://localhost:3000/api-docs> (needs internet: the UI is loaded from a CDN).
+- OpenAPI 3 file: [swagger.yaml](swagger.yaml), also served at <http://localhost:3000/api-docs/swagger.yaml>.
 - Full specification and test scenarios: [Hotels API Hub](https://claude.ai/artifact/8bTwpWBxNdGbwSVSuCExm1) (private, available to the author only).
 - Test cases: [docs/api-cases.md](../docs/api-cases.md).

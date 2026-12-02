@@ -1,0 +1,1690 @@
+openapi: 3.0.3
+
+info:
+  title: Hotels API
+  version: 1.0.0
+  description: |
+    REST API for the staff of **Grand Carpathian Hotel** (learning project for API testing).
+
+    ## How to try it
+    1. Open **Auth → POST /auth/login**, press **Try it out → Execute** (example: `reception` / `Reception123!`).
+    2. Copy `token` from the response.
+    3. Press **Authorize** (top right), paste the token (without the word `Bearer`) and press **Authorize**.
+    4. Now every other endpoint can be called with **Try it out**.
+
+    ## General rules
+    - All endpoints except `POST /auth/login` require `Authorization: Bearer <token>`. The token lives **1 hour**.
+    - Roles: `admin` can do everything; `receptionist` gets **403** on `PATCH /rooms/{id}/status` and `DELETE /guests/{id}`.
+    - Dates: `YYYY-MM-DD`; date-time: `YYYY-MM-DD HH:MM:SS`; time zone **Europe/Kyiv**.
+    - Money: UAH, numbers with up to 2 decimal places.
+    - POST/PATCH with a body need `Content-Type: application/json`, otherwise **415**.
+    - Unknown fields in the body are ignored.
+    - Unknown route → **404 ROUTE_NOT_FOUND**; known route with a wrong method → **405 METHOD_NOT_ALLOWED** + `Allow` header.
+    - Check order: 404/405 → 401 → 403 → 415 → 400 → 404 (resource in path) → 422 (id in body) → 409. The first problem found is returned.
+    - **500 is never an expected result.** If the API returns 500, it is a bug.
+
+    ## Error format
+    Every error has the same shape: `{ "error": "CODE", "message": "...", "details": [...] }`.
+    `details` lists **all** invalid fields for 400 and is `[]` for other codes.
+
+    > Example dates in this file (December 2026) may become past dates later.
+    > If you get `check_in: must not be in the past`, change the dates in the request.
+  contact:
+    name: Karina Skyrtach
+    url: https://github.com/karina-skyrtach/hotels-api-testing
+
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Local API (`cd api` → `npm start`)
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Auth
+    description: Staff login
+  - name: Rooms
+    description: Room types and rooms
+  - name: Availability
+    description: Free room types for dates and price calculation
+  - name: Rates
+    description: Rate plans and promo codes
+  - name: Guests
+    description: Hotel guests
+  - name: Bookings
+    description: Bookings and their life cycle (cancel, check-in, check-out)
+  - name: Services
+    description: Extra services (breakfast, transfer, spa...)
+  - name: Payments
+    description: Payments for a booking
+  - name: Reviews
+    description: Guest reviews
+
+paths:
+  # ============================ AUTH ============================
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Staff login, returns a token for 1 hour
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            examples:
+              receptionist:
+                summary: Receptionist
+                value: { username: reception, password: Reception123! }
+              admin:
+                summary: Admin
+                value: { username: admin, password: Admin123! }
+              disabled:
+                summary: Disabled account (→ 403)
+                value: { username: disabled, password: Disabled123! }
+      responses:
+        '200':
+          description: Login successful. The response never contains the password or its hash.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Wrong username **or** password (same message for both). Username is case-sensitive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: INVALID_CREDENTIALS
+                message: Invalid username or password
+                details: []
+        '403':
+          description: Account is disabled (`is_active = 0`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: ACCOUNT_DISABLED
+                message: Account is disabled
+                details: []
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  # ============================ ROOMS ============================
+  /room-types:
+    get:
+      tags: [Rooms]
+      summary: All room types (7), cheapest first, no pagination
+      operationId: listRoomTypes
+      responses:
+        '200':
+          description: List of room types sorted by `base_price` ascending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RoomType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /room-types/{id}:
+    get:
+      tags: [Rooms]
+      summary: One room type + amenities
+      operationId: getRoomType
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Room type with `amenities` (sorted alphabetically)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomTypeDetails'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /rooms:
+    get:
+      tags: [Rooms]
+      summary: Rooms with filters and pagination, sorted by room number
+      description: All filters are combined with **AND**. No matches → `200` with empty `data`.
+      operationId: listRooms
+      parameters:
+        - name: floor
+          in: query
+          schema: { type: integer, minimum: 2, maximum: 13 }
+          example: 3
+        - name: room_type
+          in: query
+          description: Room type code
+          schema:
+            $ref: '#/components/schemas/RoomTypeCode'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/RoomStatus'
+        - name: is_accessible
+          in: query
+          description: '`1` = accessible room, `0` = not. `true`/`false` → 400'
+          schema: { type: integer, enum: [0, 1] }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page of rooms
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Room'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /rooms/{id}:
+    get:
+      tags: [Rooms]
+      summary: One room
+      operationId: getRoom
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /rooms/{id}/status:
+    patch:
+      tags: [Rooms]
+      summary: Change room technical status (admin only)
+      description: |
+        Setting the same status again also returns 200.
+        Future bookings of the room are **not** changed or cancelled.
+      operationId: updateRoomStatus
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  $ref: '#/components/schemas/RoomStatus'
+            example: { status: maintenance }
+      responses:
+        '200':
+          description: Updated room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`ROOM_OCCUPIED` — setting `maintenance`/`out_of_order` while a guest is checked in'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: ROOM_OCCUPIED
+                message: A guest is currently checked in to this room
+                details: []
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  # ============================ AVAILABILITY ============================
+  /availability:
+    get:
+      tags: [Availability]
+      summary: Free room types for dates + price. Books nothing
+      description: |
+        A room type is returned when its capacity fits **and** it has at least one room
+        with status `active`/`cleaning` without overlapping active bookings.
+
+        - Overlap: `existing.check_in < new.check_out` AND `new.check_in < existing.check_out`
+          (check-out of one guest = check-in of another on the same day is **not** an overlap).
+        - `cancelled` and `no_show` bookings are ignored.
+        - Price formula: `room_total = round( Σ per night base_price × season_multiplier × price_modifier × (1 − discount_percent/100), 2 )`.
+        - `price` in `nights_breakdown` = `base_price × season_multiplier` (without rate plan and discount).
+      operationId: getAvailability
+      parameters:
+        - name: check_in
+          in: query
+          required: true
+          description: Today … today + 365 days
+          schema: { type: string, format: date }
+          example: '2026-12-18'
+        - name: check_out
+          in: query
+          required: true
+          description: Later than `check_in`, max 30 nights
+          schema: { type: string, format: date }
+          example: '2026-12-21'
+        - name: adults
+          in: query
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 4 }
+          example: 2
+        - name: children
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 2, default: 0 }
+        - name: rate_plan
+          in: query
+          description: Rate plan code
+          schema:
+            $ref: '#/components/schemas/RatePlanCode'
+        - name: promo_code
+          in: query
+          description: Case-insensitive (`welcome10` = `WELCOME10`)
+          schema: { type: string }
+          example: WELCOME10
+      responses:
+        '200':
+          description: Free room types. Nothing free → `room_types` is `[]`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Availability'
+        '400':
+          description: |
+            Invalid parameters (`VALIDATION_ERROR`) or promo code exists but is not valid now
+            (`PROMO_INVALID`, reason in `details`: `INACTIVE`, `NOT_STARTED`, `EXPIRED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                validation:
+                  $ref: '#/components/examples/ValidationError'
+                promoInvalid:
+                  $ref: '#/components/examples/PromoInvalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PromoNotFound'
+
+  # ============================ RATES ============================
+  /rate-plans:
+    get:
+      tags: [Rates]
+      summary: All rate plans (5), no pagination
+      description: '`is_refundable` decides the cancellation penalty: `true` → 0, `false` → 100% of `room_total`.'
+      operationId: listRatePlans
+      responses:
+        '200':
+          description: List of rate plans
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RatePlan'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /promo-codes/{code}/validate:
+    get:
+      tags: [Rates]
+      summary: Is the promo code valid today
+      description: |
+        Valid when `is_active = 1` **and** today is between `valid_from` and `valid_to` (inclusive).
+        There is no usage limit. Case-insensitive.
+
+        Here "not valid" is **200** with `valid: false`, because it is an answer to a question.
+        In `GET /availability` and `POST /bookings` an invalid code is **400**.
+      operationId: validatePromoCode
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string }
+          examples:
+            valid:
+              summary: Valid code
+              value: WELCOME10
+            expired:
+              summary: Expired code
+              value: SKI2025
+            inactive:
+              summary: Inactive code
+              value: OLDCODE
+      responses:
+        '200':
+          description: Code exists. `valid` shows whether it works today.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PromoValidation'
+              examples:
+                valid:
+                  summary: valid true
+                  value:
+                    code: WELCOME10
+                    valid: true
+                    discount_percent: 10
+                    valid_from: '2025-01-01'
+                    valid_to: '2027-12-31'
+                expired:
+                  summary: valid false
+                  value:
+                    code: SKI2025
+                    valid: false
+                    reason: EXPIRED
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PromoNotFound'
+
+  # ============================ GUESTS ============================
+  /guests:
+    get:
+      tags: [Guests]
+      summary: Guests with search and pagination
+      description: Sorted by `last_name`, `first_name`. Special characters (`'`, `%`, `--`) are searched as plain text.
+      operationId: listGuests
+      parameters:
+        - name: email
+          in: query
+          description: Exact match, case-insensitive. Email is not unique, so several guests can be returned.
+          schema: { type: string }
+        - name: last_name
+          in: query
+          description: Beginning of the last name, at least 2 characters (`Ков` → Коваленко, Ковальчук)
+          schema: { type: string, minLength: 2 }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page of guests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Guest'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Guests]
+      summary: Create a guest
+      description: |
+        At least one contact is required: `email` or `phone`.
+        `loyalty_level` (= `None`) and `created_at` are set by the server.
+        Duplicate emails are **not** blocked.
+      operationId: createGuest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GuestCreate'
+            example:
+              first_name: Олена
+              last_name: Шевченко
+              email: olena.shevchenko@example.com
+              phone: '+380671234567'
+              country: Ukraine
+              date_of_birth: '1990-05-14'
+              document_number: FA123456
+      responses:
+        '201':
+          description: Created guest
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Guest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  /guests/{id}:
+    get:
+      tags: [Guests]
+      summary: One guest + number of bookings
+      operationId: getGuest
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Guest with `bookings_count`
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Guest'
+                  - type: object
+                    required: [bookings_count]
+                    properties:
+                      bookings_count: { type: integer, minimum: 0, example: 3 }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Guests]
+      summary: Partial update of a guest
+      description: |
+        Same rules as in `POST /guests`. Send only the fields you want to change.
+        `null` for an optional field clears it. The guest must keep at least one contact (email or phone).
+      operationId: updateGuest
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GuestUpdate'
+            example: { phone: '+380501112233', country: Poland }
+      responses:
+        '200':
+          description: Updated guest
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Guest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+    delete:
+      tags: [Guests]
+      summary: Delete a guest (admin only)
+      operationId: deleteGuest
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Deleted, no body. A repeated GET returns 404.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`GUEST_HAS_BOOKINGS` — the guest has at least one booking in any status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: GUEST_HAS_BOOKINGS
+                message: Guest has bookings and cannot be deleted
+                details: []
+
+  # ============================ BOOKINGS ============================
+  /bookings:
+    get:
+      tags: [Bookings]
+      summary: Bookings with filters and pagination, newest check-in first
+      operationId: listBookings
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - name: source
+          in: query
+          schema:
+            $ref: '#/components/schemas/BookingSource'
+        - name: check_in_from
+          in: query
+          description: Inclusive. Must not be later than `check_in_to`.
+          schema: { type: string, format: date }
+        - name: check_in_to
+          in: query
+          description: Inclusive
+          schema: { type: string, format: date }
+        - name: guest_id
+          in: query
+          description: Non-existing guest → 200 with empty `data`
+          schema: { type: integer, minimum: 1 }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page of bookings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/BookingListItem'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Bookings]
+      summary: Create a booking → status confirmed
+      description: |
+        - `booking_code` = `GCH-<year>-<booking_id, 6 digits>`.
+        - `room_total` is calculated with the formula from `GET /availability`;
+          `services_total` = 0; `total_price` = `room_total`.
+        - Capacity (`adults` ≤ `max_adults`, `children` ≤ `max_children` of the room type) → 400.
+        - `source: walk_in` is allowed only when `check_in` is today.
+      operationId: createBooking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookingCreate'
+            examples:
+              simple:
+                summary: Booking without promo code
+                value:
+                  guest_id: 1
+                  room_id: 11
+                  rate_plan_id: 1
+                  check_in: '2026-12-18'
+                  check_out: '2026-12-21'
+                  adults: 2
+                  children: 0
+                  source: phone
+              withPromo:
+                summary: Booking with promo code and special requests
+                value:
+                  guest_id: 1
+                  room_id: 11
+                  rate_plan_id: 1
+                  check_in: '2027-02-01'
+                  check_out: '2027-02-04'
+                  adults: 2
+                  source: website
+                  promo_code: WELCOME10
+                  special_requests: High floor, please
+      responses:
+        '201':
+          description: Created booking (full card)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingCard'
+        '400':
+          description: Invalid fields (`VALIDATION_ERROR`) or promo code is not valid now (`PROMO_INVALID`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                validation:
+                  $ref: '#/components/examples/ValidationError'
+                promoInvalid:
+                  $ref: '#/components/examples/PromoInvalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PromoNotFound'
+        '409':
+          description: |
+            - `ROOM_NOT_BOOKABLE` — the room is in `maintenance` / `out_of_order`
+            - `ROOM_UNAVAILABLE` — dates overlap with an active booking of this room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notBookable:
+                  summary: ROOM_NOT_BOOKABLE
+                  value:
+                    error: ROOM_NOT_BOOKABLE
+                    message: Room is in status maintenance
+                    details: []
+                unavailable:
+                  summary: ROOM_UNAVAILABLE
+                  value:
+                    error: ROOM_UNAVAILABLE
+                    message: Room is already booked for these dates
+                    details: []
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ReferenceNotFound'
+
+  /bookings/{code}:
+    get:
+      tags: [Bookings]
+      summary: Full booking card
+      operationId: getBooking
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      responses:
+        '200':
+          description: Booking card
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingCard'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /bookings/{code}/cancel:
+    post:
+      tags: [Bookings]
+      summary: Cancel a booking (pending / confirmed → cancelled)
+      description: |
+        Penalty depends only on `is_refundable` of the rate plan: `true` → 0, `false` → 100% of `room_total`.
+        Time before check-in does not matter. The server does not create refunds.
+        No request body.
+      operationId: cancelBooking
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      responses:
+        '200':
+          description: Booking card with `cancelled_at` and `cancellation.penalty`
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BookingCard'
+                  - type: object
+                    required: [cancellation]
+                    properties:
+                      cancellation:
+                        type: object
+                        required: [penalty]
+                        properties:
+                          penalty: { type: number, minimum: 0, example: 0 }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/InvalidTransition'
+
+  /bookings/{code}/check-in:
+    post:
+      tags: [Bookings]
+      summary: Check-in (confirmed → checked_in)
+      description: |
+        Allowed from the day of `check_in` until the day before `check_out`
+        (late arrival is allowed, the price does not change). No request body.
+      operationId: checkInBooking
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      responses:
+        '200':
+          description: Booking card with status `checked_in`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingCard'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            - `INVALID_STATUS_TRANSITION` — status is not `confirmed`
+            - `CHECK_IN_NOT_ALLOWED` — today is before `check_in` or on/after `check_out`
+            - `ROOM_NOT_BOOKABLE` — the room is in `maintenance` / `out_of_order`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: CHECK_IN_NOT_ALLOWED
+                message: Check-in is allowed from 2026-12-18 until the day before 2026-12-21
+                details: []
+
+  /bookings/{code}/check-out:
+    post:
+      tags: [Bookings]
+      summary: Check-out (checked_in → checked_out)
+      description: Allowed only when `balance_due` = 0. Early departure is allowed, the sum is not recalculated. No request body.
+      operationId: checkOutBooking
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      responses:
+        '200':
+          description: Booking card with status `checked_out`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingCard'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            - `INVALID_STATUS_TRANSITION` — status is not `checked_in`
+            - `BALANCE_DUE` — the booking is not fully paid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: BALANCE_DUE
+                message: 'Booking must be fully paid first. Balance due: 5216.4'
+                details: []
+
+  # ============================ SERVICES ============================
+  /services:
+    get:
+      tags: [Services]
+      summary: Service catalog (14), no pagination
+      operationId: listServices
+      parameters:
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [food, transport, wellness, other]
+      responses:
+        '200':
+          description: List of services
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Service'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /bookings/{code}/services:
+    post:
+      tags: [Services]
+      summary: Add a service to a booking and recalculate totals
+      description: |
+        `services_total += quantity × unit_price`; `total_price = room_total + services_total`.
+        The same service can be added several times. Added services cannot be changed or deleted via the API.
+      operationId: addBookingService
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookingServiceCreate'
+            example: { service_id: 4, quantity: 1, service_date: '2026-12-19' }
+      responses:
+        '201':
+          description: Added service + new totals
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingServiceResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            - `BOOKING_NOT_ACTIVE` — booking is `cancelled`, `checked_out` or `no_show`
+            - `SERVICE_ALREADY_INCLUDED` — breakfast (id 1) for rate plan `BB` / `NRF_BB`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: SERVICE_ALREADY_INCLUDED
+                message: Breakfast is already included in the rate plan
+                details: []
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ReferenceNotFound'
+
+  # ============================ PAYMENTS ============================
+  /bookings/{code}/payments:
+    get:
+      tags: [Payments]
+      summary: Payments of a booking (oldest first) + summary
+      description: '`paid_total` = sum of payments with status `paid` and `refunded` (refunds have negative amounts, only old records).'
+      operationId: listPayments
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      responses:
+        '200':
+          description: Payments and summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, summary]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Payment'
+                  summary:
+                    $ref: '#/components/schemas/PaymentSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Payments]
+      summary: Accept a payment (full or partial) → status paid
+      description: There is no protection against double payment (known limitation).
+      operationId: createPayment
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentCreate'
+            example: { amount: 2235.6, method: card }
+      responses:
+        '201':
+          description: Created payment + updated summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payment, summary]
+                properties:
+                  payment:
+                    $ref: '#/components/schemas/Payment'
+                  summary:
+                    $ref: '#/components/schemas/PaymentSummary'
+        '400':
+          description: Invalid amount or method; amount is greater than `balance_due`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: VALIDATION_ERROR
+                message: Request validation failed
+                details:
+                  - field: amount
+                    message: must not exceed balance_due (5216.4)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            - `BOOKING_NOT_ACTIVE` — booking is `cancelled`, `checked_out` or `no_show`
+            - `NOTHING_TO_PAY` — `balance_due` = 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: NOTHING_TO_PAY
+                message: Booking is already fully paid
+                details: []
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  # ============================ REVIEWS ============================
+  /reviews:
+    get:
+      tags: [Reviews]
+      summary: Reviews with pagination, newest first
+      operationId: listReviews
+      parameters:
+        - name: rating
+          in: query
+          description: Exact match
+          schema: { type: integer, minimum: 1, maximum: 5 }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page of reviews (no guest last name or contacts)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Review'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /bookings/{code}/review:
+    post:
+      tags: [Reviews]
+      summary: Add a guest review (one per booking, only after check-out)
+      description: Reviews cannot be changed or deleted via the API.
+      operationId: createReview
+      parameters:
+        - $ref: '#/components/parameters/BookingCode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCreate'
+            example:
+              rating: 5
+              title: Great stay
+              comment: Clean room and a beautiful view of the mountains.
+      responses:
+        '201':
+          description: Created review
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            - `REVIEW_NOT_ALLOWED` — booking status is not `checked_out`
+            - `REVIEW_EXISTS` — the booking already has a review
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: REVIEW_EXISTS
+                message: This booking already has a review
+                details: []
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+# =================================================================
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token from `POST /auth/login`. Paste only the token, Swagger UI adds `Bearer` itself.
+
+  parameters:
+    IdPath:
+      name: id
+      in: path
+      required: true
+      description: Positive integer (`abc`, `0`, `1.5` → 400)
+      schema: { type: integer, minimum: 1 }
+      example: 1
+    BookingCode:
+      name: code
+      in: path
+      required: true
+      description: Booking code in format `GCH-YYYY-NNNNNN` (other format → 400)
+      schema:
+        type: string
+        pattern: '^GCH-\d{4}-\d{6}$'
+      example: GCH-2025-010006
+    Page:
+      name: page
+      in: query
+      description: Page number. A page after the last one → 200 with empty `data`.
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      description: Items per page. Out of range → 400 (no silent cut).
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    BadRequest:
+      description: Validation error. `details` lists all invalid fields.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            validation:
+              $ref: '#/components/examples/ValidationError'
+    Unauthorized:
+      description: Token is missing, invalid or expired
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: UNAUTHORIZED
+            message: Missing, invalid or expired token
+            details: []
+    Forbidden:
+      description: Only admin can perform this action
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: FORBIDDEN
+            message: Only admin can perform this action
+            details: []
+    NotFound:
+      description: Resource from the path does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: NOT_FOUND
+            message: Booking not found
+            details: []
+    PromoNotFound:
+      description: Promo code does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: PROMO_NOT_FOUND
+            message: Promo code NOPE not found
+            details: []
+    ReferenceNotFound:
+      description: An id in the request **body** does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: REFERENCE_NOT_FOUND
+            message: Referenced record does not exist
+            details:
+              - field: guest_id
+                message: guest does not exist
+    InvalidTransition:
+      description: This action is not allowed for the current booking status
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: INVALID_STATUS_TRANSITION
+            message: Cannot cancel a booking with status checked_out
+            details: []
+    UnsupportedMediaType:
+      description: '`Content-Type` is not `application/json`'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: UNSUPPORTED_MEDIA_TYPE
+            message: Content-Type must be application/json
+            details: []
+
+  examples:
+    ValidationError:
+      summary: VALIDATION_ERROR
+      value:
+        error: VALIDATION_ERROR
+        message: Request validation failed
+        details:
+          - field: check_out
+            message: must be later than check_in
+    PromoInvalid:
+      summary: PROMO_INVALID
+      value:
+        error: PROMO_INVALID
+        message: Promo code SKI2025 is not valid now
+        details:
+          - field: promo_code
+            message: EXPIRED
+
+  schemas:
+    # ---------- common ----------
+    Error:
+      type: object
+      required: [error, message, details]
+      properties:
+        error:
+          type: string
+          description: Machine-readable error code
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          example: Request validation failed
+        details:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string, example: adults }
+              message: { type: string, example: must be an integer from 1 to 2 }
+    Pagination:
+      type: object
+      required: [page, limit, total, total_pages]
+      properties:
+        page: { type: integer, example: 2 }
+        limit: { type: integer, example: 20 }
+        total: { type: integer, example: 280 }
+        total_pages: { type: integer, example: 14 }
+    Money:
+      type: number
+      description: UAH, up to 2 decimal places
+      example: 7452.0
+
+    # ---------- enums ----------
+    RoomTypeCode:
+      type: string
+      enum: [STD, SUP, DLX, FAM, JST, STE, PRS]
+    RoomStatus:
+      type: string
+      description: Case-sensitive
+      enum: [active, cleaning, maintenance, out_of_order]
+    RatePlanCode:
+      type: string
+      enum: [BAR, BB, NRF, EARLY, NRF_BB]
+      default: BAR
+    BookingStatus:
+      type: string
+      enum: [pending, confirmed, checked_in, checked_out, cancelled, no_show]
+    BookingSource:
+      type: string
+      enum: [website, phone, walk_in, booking_com, expedia]
+    PaymentMethod:
+      type: string
+      enum: [card, cash, bank_transfer]
+
+    # ---------- auth ----------
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1, example: reception }
+        password: { type: string, minLength: 1, format: password, example: Reception123! }
+    LoginResponse:
+      type: object
+      required: [token, expires_in, user]
+      properties:
+        token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOjIsInVzZXJuYW1lIjoicmVjZXB0aW9uIn0.signature
+        expires_in:
+          type: integer
+          description: Seconds
+          example: 3600
+        user:
+          type: object
+          required: [id, username, role]
+          properties:
+            id: { type: integer, example: 2 }
+            username: { type: string, example: reception }
+            role: { type: string, enum: [admin, receptionist] }
+
+    # ---------- rooms ----------
+    RoomType:
+      type: object
+      required: [room_type_id, code, name, max_adults, max_children, base_price, rooms_count]
+      properties:
+        room_type_id: { type: integer, example: 1 }
+        code:
+          $ref: '#/components/schemas/RoomTypeCode'
+        name: { type: string, example: Standard }
+        max_adults: { type: integer, example: 2 }
+        max_children: { type: integer, example: 1 }
+        bed_type: { type: string, example: Queen }
+        area_sqm: { type: number, example: 22 }
+        view: { type: string, example: City }
+        base_price:
+          $ref: '#/components/schemas/Money'
+        description: { type: string, nullable: true }
+        rooms_count: { type: integer, example: 41 }
+    RoomTypeDetails:
+      allOf:
+        - $ref: '#/components/schemas/RoomType'
+        - type: object
+          required: [amenities]
+          properties:
+            amenities:
+              type: array
+              items: { type: string }
+              example: [Air conditioning, Safe, Wi-Fi]
+    Room:
+      type: object
+      required: [room_id, room_number, floor, room_type, is_smoking, is_accessible, status]
+      properties:
+        room_id: { type: integer, example: 12 }
+        room_number: { type: string, example: '212' }
+        floor: { type: integer, example: 2 }
+        room_type:
+          type: object
+          required: [room_type_id, code, name]
+          properties:
+            room_type_id: { type: integer, example: 1 }
+            code:
+              $ref: '#/components/schemas/RoomTypeCode'
+            name: { type: string, example: Standard }
+        is_smoking: { type: integer, enum: [0, 1], example: 0 }
+        is_accessible: { type: integer, enum: [0, 1], example: 0 }
+        status:
+          $ref: '#/components/schemas/RoomStatus'
+
+    # ---------- availability ----------
+    Availability:
+      type: object
+      required: [check_in, check_out, nights, adults, children, rate_plan, promo, room_types]
+      properties:
+        check_in: { type: string, format: date, example: '2026-12-18' }
+        check_out: { type: string, format: date, example: '2026-12-21' }
+        nights: { type: integer, example: 3 }
+        adults: { type: integer, example: 2 }
+        children: { type: integer, example: 0 }
+        rate_plan:
+          type: object
+          required: [code, price_modifier]
+          properties:
+            code:
+              $ref: '#/components/schemas/RatePlanCode'
+            price_modifier: { type: number, example: 1.0 }
+        promo:
+          type: object
+          nullable: true
+          description: '`null` when no promo code was sent'
+          required: [code, discount_percent]
+          properties:
+            code: { type: string, example: WELCOME10 }
+            discount_percent: { type: number, example: 10 }
+        room_types:
+          type: array
+          items:
+            type: object
+            required: [room_type_id, code, name, available_rooms, nights_breakdown, room_total]
+            properties:
+              room_type_id: { type: integer, example: 1 }
+              code:
+                $ref: '#/components/schemas/RoomTypeCode'
+              name: { type: string, example: Standard }
+              available_rooms: { type: integer, example: 41 }
+              nights_breakdown:
+                type: array
+                items:
+                  type: object
+                  required: [date, season_multiplier, price]
+                  properties:
+                    date: { type: string, format: date, example: '2026-12-20' }
+                    season_multiplier: { type: number, example: 1.45 }
+                    price:
+                      $ref: '#/components/schemas/Money'
+              room_total:
+                $ref: '#/components/schemas/Money'
+
+    # ---------- rates ----------
+    RatePlan:
+      type: object
+      required: [rate_plan_id, code, name, price_modifier, breakfast_included, is_refundable]
+      properties:
+        rate_plan_id: { type: integer, example: 3 }
+        code:
+          $ref: '#/components/schemas/RatePlanCode'
+        name: { type: string, example: Non-refundable -15% }
+        price_modifier: { type: number, example: 0.85 }
+        breakfast_included: { type: boolean, example: false }
+        is_refundable: { type: boolean, example: false }
+    PromoValidation:
+      type: object
+      required: [code, valid]
+      description: When `valid` is true, discount fields are present; when false, `reason` is present.
+      properties:
+        code: { type: string, example: WELCOME10 }
+        valid: { type: boolean }
+        discount_percent: { type: number, example: 10 }
+        valid_from: { type: string, format: date }
+        valid_to: { type: string, format: date }
+        reason:
+          type: string
+          description: 'Priority: INACTIVE → NOT_STARTED → EXPIRED'
+          enum: [INACTIVE, NOT_STARTED, EXPIRED]
+
+    # ---------- guests ----------
+    Guest:
+      type: object
+      required: [guest_id, first_name, last_name, email, phone, country, date_of_birth, document_number, loyalty_level, created_at]
+      properties:
+        guest_id: { type: integer, example: 3009 }
+        first_name: { type: string, example: Олена }
+        last_name: { type: string, example: Шевченко }
+        email: { type: string, format: email, nullable: true, example: olena.shevchenko@example.com }
+        phone: { type: string, nullable: true, example: '+380671234567' }
+        country: { type: string, nullable: true, example: Ukraine }
+        date_of_birth: { type: string, format: date, nullable: true, example: '1990-05-14' }
+        document_number: { type: string, nullable: true, example: FA123456 }
+        loyalty_level: { type: string, example: None }
+        created_at: { type: string, example: '2026-12-02 15:10:00' }
+    GuestFields:
+      type: object
+      description: Field rules shared by POST and PATCH
+      properties:
+        first_name:
+          type: string
+          minLength: 1
+          maxLength: 50
+          description: Letters (Latin, Cyrillic), spaces, hyphens, apostrophes. Spaces around are trimmed.
+        last_name:
+          type: string
+          minLength: 1
+          maxLength: 50
+          description: Same rules as `first_name`
+        email:
+          type: string
+          format: email
+          maxLength: 100
+          nullable: true
+          description: '`name@domain.tld`, no spaces. Saved in lower case.'
+        phone:
+          type: string
+          nullable: true
+          pattern: '^\+\d{10,15}$'
+          description: '`+` and 10–15 digits, e.g. `+380671234567`'
+        country:
+          type: string
+          maxLength: 56
+          nullable: true
+        date_of_birth:
+          type: string
+          format: date
+          nullable: true
+          description: Not earlier than 1900-01-01; the guest must be at least 18
+        document_number:
+          type: string
+          nullable: true
+          pattern: '^[A-Za-z0-9]{5,20}$'
+          description: 5–20 Latin letters or digits
+    GuestCreate:
+      allOf:
+        - $ref: '#/components/schemas/GuestFields'
+        - type: object
+          required: [first_name, last_name]
+          description: '`email` or `phone` is required'
+    GuestUpdate:
+      allOf:
+        - $ref: '#/components/schemas/GuestFields'
+        - type: object
+          minProperties: 1
+          description: At least one known field. `first_name` / `last_name` cannot be `null`.
+
+    # ---------- bookings ----------
+    BookingListItem:
+      type: object
+      required: [booking_code, guest, room_number, room_type_code, check_in, check_out, nights, status, source, total_price]
+      properties:
+        booking_code: { type: string, example: GCH-2026-010007 }
+        guest:
+          $ref: '#/components/schemas/GuestShort'
+        room_number: { type: string, example: '212' }
+        room_type_code:
+          $ref: '#/components/schemas/RoomTypeCode'
+        check_in: { type: string, format: date, example: '2026-12-18' }
+        check_out: { type: string, format: date, example: '2026-12-21' }
+        nights: { type: integer, example: 3 }
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        source:
+          $ref: '#/components/schemas/BookingSource'
+        total_price:
+          $ref: '#/components/schemas/Money'
+    GuestShort:
+      type: object
+      required: [guest_id, first_name, last_name]
+      properties:
+        guest_id: { type: integer, example: 15 }
+        first_name: { type: string, example: Олена }
+        last_name: { type: string, example: Шевченко }
+    BookingCard:
+      type: object
+      required: [booking_code, status, source, guest, room, rate_plan, promo, check_in, check_out, nights, adults, children,
+                 special_requests, room_total, services_total, total_price, paid_total, balance_due, created_at, cancelled_at]
+      properties:
+        booking_code: { type: string, example: GCH-2026-010007 }
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        source:
+          $ref: '#/components/schemas/BookingSource'
+        guest:
+          $ref: '#/components/schemas/GuestShort'
+        room:
+          type: object
+          required: [room_id, room_number, room_type_code]
+          properties:
+            room_id: { type: integer, example: 12 }
+            room_number: { type: string, example: '212' }
+            room_type_code:
+              $ref: '#/components/schemas/RoomTypeCode'
+        rate_plan:
+          type: object
+          required: [rate_plan_id, code]
+          properties:
+            rate_plan_id: { type: integer, example: 1 }
+            code:
+              $ref: '#/components/schemas/RatePlanCode'
+        promo:
+          type: object
+          nullable: true
+          description: '`null` when the booking has no promo code'
+          required: [code, discount_percent]
+          properties:
+            code: { type: string, example: WELCOME10 }
+            discount_percent: { type: number, example: 10 }
+        check_in: { type: string, format: date, example: '2026-12-18' }
+        check_out: { type: string, format: date, example: '2026-12-21' }
+        nights: { type: integer, example: 3 }
+        adults: { type: integer, example: 2 }
+        children: { type: integer, example: 0 }
+        special_requests: { type: string, nullable: true, example: null }
+        room_total:
+          $ref: '#/components/schemas/Money'
+        services_total:
+          $ref: '#/components/schemas/Money'
+        total_price:
+          $ref: '#/components/schemas/Money'
+        paid_total:
+          $ref: '#/components/schemas/Money'
+        balance_due:
+          $ref: '#/components/schemas/Money'
+        created_at: { type: string, example: '2026-12-02 15:40:00' }
+        cancelled_at: { type: string, nullable: true, example: null }
+    BookingCreate:
+      type: object
+      required: [guest_id, room_id, rate_plan_id, check_in, check_out, adults, source]
+      properties:
+        guest_id: { type: integer, minimum: 1, description: Must exist (otherwise 422) }
+        room_id: { type: integer, minimum: 1, description: Must exist (otherwise 422) }
+        rate_plan_id: { type: integer, minimum: 1, description: Must exist (otherwise 422) }
+        check_in: { type: string, format: date, description: Today … today + 365 days }
+        check_out: { type: string, format: date, description: Later than check_in, max 30 nights }
+        adults: { type: integer, minimum: 1, description: '1 … max_adults of the room type' }
+        children: { type: integer, minimum: 0, default: 0, description: '0 … max_children of the room type' }
+        source:
+          $ref: '#/components/schemas/BookingSource'
+        promo_code: { type: string, nullable: true, description: 'Must be valid (rules of /promo-codes/{code}/validate)' }
+        special_requests: { type: string, maxLength: 500, nullable: true, description: HTML is not executed }
+
+    # ---------- services ----------
+    Service:
+      type: object
+      required: [service_id, name, category, price, unit]
+      properties:
+        service_id: { type: integer, example: 4 }
+        name: { type: string, example: Масаж (60 хв) }
+        category: { type: string, enum: [food, transport, wellness, other] }
+        price:
+          $ref: '#/components/schemas/Money'
+        unit: { type: string, enum: [per_person, per_night, per_item, per_trip] }
+    BookingServiceCreate:
+      type: object
+      required: [service_id, quantity, service_date]
+      properties:
+        service_id: { type: integer, minimum: 1, description: Must exist (otherwise 422) }
+        quantity: { type: integer, minimum: 1, maximum: 20 }
+        service_date: { type: string, format: date, description: Between check_in and check_out of the booking (inclusive) }
+    BookingServiceResult:
+      type: object
+      required: [booking_service, services_total, total_price]
+      properties:
+        booking_service:
+          type: object
+          required: [booking_service_id, service_id, name, quantity, unit_price, line_total, service_date]
+          properties:
+            booking_service_id: { type: integer, example: 5001 }
+            service_id: { type: integer, example: 4 }
+            name: { type: string, example: Масаж (60 хв) }
+            quantity: { type: integer, example: 1 }
+            unit_price:
+              $ref: '#/components/schemas/Money'
+            line_total:
+              $ref: '#/components/schemas/Money'
+            service_date: { type: string, format: date, example: '2026-12-19' }
+        services_total:
+          $ref: '#/components/schemas/Money'
+        total_price:
+          $ref: '#/components/schemas/Money'
+
+    # ---------- payments ----------
+    Payment:
+      type: object
+      required: [payment_id, amount, method, status, paid_at]
+      properties:
+        payment_id: { type: integer, example: 12001 }
+        amount:
+          $ref: '#/components/schemas/Money'
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        status: { type: string, enum: [paid, refunded], example: paid }
+        paid_at: { type: string, example: '2026-12-02 15:45:00' }
+    PaymentSummary:
+      type: object
+      required: [total_price, paid_total, balance_due]
+      properties:
+        total_price:
+          $ref: '#/components/schemas/Money'
+        paid_total:
+          $ref: '#/components/schemas/Money'
+        balance_due:
+          $ref: '#/components/schemas/Money'
+    PaymentCreate:
+      type: object
+      required: [amount, method]
+      properties:
+        amount:
+          type: number
+          exclusiveMinimum: true
+          minimum: 0
+          multipleOf: 0.01
+          description: '> 0, ≤ balance_due, max 2 decimal places. A string like "100" → 400.'
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+
+    # ---------- reviews ----------
+    Review:
+      type: object
+      required: [review_id, booking_code, guest_first_name, rating, title, comment, created_at]
+      properties:
+        review_id: { type: integer, example: 901 }
+        booking_code: { type: string, example: GCH-2025-010006 }
+        guest_first_name: { type: string, example: Яна }
+        rating: { type: integer, minimum: 1, maximum: 5, example: 5 }
+        title: { type: string, nullable: true, example: Great stay }
+        comment: { type: string, nullable: true }
+        created_at: { type: string, example: '2026-12-02 16:00:00' }
+    ReviewCreate:
+      type: object
+      required: [rating]
+      properties:
+        rating: { type: integer, minimum: 1, maximum: 5, description: '4.5, "5", 0, 6 → 400' }
+        title: { type: string, maxLength: 100, nullable: true }
+        comment: { type: string, maxLength: 2000, nullable: true, description: HTML is not executed }
